@@ -33,31 +33,41 @@ export interface Params {
   maxHoldSlots: number;
   maxExposureSol: number;
   minBuyShare: number; // buy volume share of recent volume
+  maxRunup: number; // skip coins that already ran more than this in lookback
+  minDipFromPeak: number; // require price at least this far below tracked peak (0 = off)
+  maxDipFromPeak: number; // skip coins further than this below peak
+  minRecentBuySol: number; // buy SOL in last 400 slots
+  maxAgeSlots: number; // skip coins created longer ago than this (0 = off)
 }
 
 export const PARAMS: Params = {
-  deepMinRealSol: 40,
+  deepMinRealSol: 50,
   deepMaxRealSol: 78,
   deepMinBuyers: 10,
-  deepMinRunup: 0.1,
+  deepMinRunup: 0.25,
   deepFirstSol: 0.4,
-  deepMaxSol: 0.4,
+  deepMaxSol: 1.6,
   breadthMinRealSol: 2.5,
   breadthMaxRealSol: 30,
-  breadthMinBuyers: 15,
-  breadthMinRunup: 0.4,
-  breadthSol: 0.02,
-  breadthMaxSol: 0.02,
+  breadthMinBuyers: 25,
+  breadthMinRunup: 0.7,
+  breadthSol: 0.05,
+  breadthMaxSol: 0.5,
   lookbackSlots: 100,
-  pyramidStep: 0.22,
-  pyramidSol: 0.3,
+  pyramidStep: 0.15,
+  pyramidSol: 0.35,
   stopLoss: -0.25,
-  takeProfit: 1.0,
+  takeProfit: 0.4,
   trailArm: 0.15,
-  trailGap: 0.25,
+  trailGap: 0.15,
   maxHoldSlots: 9000,
   maxExposureSol: 8.2,
-  minBuyShare: 0.55,
+  minBuyShare: 0.7,
+  maxRunup: 10,
+  minDipFromPeak: 0,
+  maxDipFromPeak: 1,
+  minRecentBuySol: 0,
+  maxAgeSlots: 0,
 };
 
 const SOL = 1e9;
@@ -69,6 +79,7 @@ interface Track {
   lastTradeSlot: number;
   trades: number;
   createdSlot: number | null;
+  peakPrice: number;
 }
 
 interface PosMeta {
@@ -76,7 +87,7 @@ interface PosMeta {
   peakPrice: number;
   lastAddPrice: number;
   firstSlot: number;
-  tier: 'deep' | 'breadth';
+  tier: 'deep' | 'breadth' | 'guard';
   spentSol: number;
   adds: number;
 }
@@ -95,7 +106,7 @@ export class Climber {
   private track(mint: string): Track {
     let t = this.tracks.get(mint);
     if (!t) {
-      t = { buyers: new Set(), samples: [], recent: [], lastTradeSlot: -1, trades: 0, createdSlot: null };
+      t = { buyers: new Set(), samples: [], recent: [], lastTradeSlot: -1, trades: 0, createdSlot: null, peakPrice: 0 };
       this.tracks.set(mint, t);
     }
     return t;
@@ -149,6 +160,8 @@ export class Climber {
         const vt = Number(e.virtual_token_reserves);
         const vq = Number(e.virtual_quote_reserves);
         if (vt > 0) {
+          const px = vq / vt;
+          if (px > t.peakPrice) t.peakPrice = px;
           const last = t.samples[t.samples.length - 1];
           if (!last || e.slot - last.slot >= 8) {
             t.samples.push({ slot: e.slot, price: vq / vt });
@@ -192,7 +205,9 @@ export class Climber {
       const held = slot - m.firstSlot;
       const stale = slot - (this.tracks.get(mint)?.lastTradeSlot ?? slot) > 1200;
       let sell = false;
-      if (ret <= this.p.stopLoss) sell = true;
+      if (m.tier === 'guard') {
+        if (ret >= 0.1 || ret <= -0.15 || held > 900) sell = true;
+      } else if (ret <= this.p.stopLoss) sell = true;
       else if (ret >= this.p.takeProfit) sell = true;
       else if (peakRet >= this.p.trailArm && price <= m.peakPrice * (1 - this.p.trailGap)) sell = true;
       else if (held > this.p.maxHoldSlots && ret < 0.1) sell = true;
@@ -228,7 +243,8 @@ export class Climber {
         if (price < m.lastAddPrice * (1 + this.p.pyramidStep)) continue;
         if (exposure >= this.p.maxExposureSol || cashSol < 0.3) continue;
         const maxBuy = Number(state.maxBuyLamports(mint)) / SOL;
-        const size = Math.min(this.p.pyramidSol, cap - m.spentSol, maxBuy * 0.98, cashSol - 0.2);
+        const addSol = m.tier === 'deep' ? this.p.pyramidSol : this.p.pyramidSol / 3;
+        const size = Math.min(addSol, cap - m.spentSol, maxBuy * 0.98, cashSol - 0.2);
         if (size < 0.02) continue;
         orders.push({
           side: 'buy',
@@ -253,9 +269,13 @@ export class Climber {
     const veryBehind = elapsed > 30000 && this.traded.size < 20;
 
     if (openCount + orders.filter((o) => o.side === 'buy').length < 5 && cashSol > 0.4) {
-      type Cand = { mint: string; score: number; tier: 'deep' | 'breadth'; size: number; price: number };
+      type Cand = { mint: string; score: number; tier: 'deep' | 'breadth' | 'guard'; size: number; price: number };
       const cands: Cand[] = [];
-      for (const [mint, curve] of state.curves) {
+      const tradedNow = new Set<string>();
+      for (const e of batch.events) if (e.event === 'TradeEvent') tradedNow.add(e.mint);
+      for (const mint of tradedNow) {
+        const curve = state.curves.get(mint);
+        if (!curve) continue;
         if (curve.complete || state.positions.has(mint) || pendingMints.has(mint)) continue;
         const t = this.tracks.get(mint);
         if (!t || slot - t.lastTradeSlot > 250) continue;
@@ -266,6 +286,17 @@ export class Climber {
         if (up === null) continue;
         const share = this.buyShare(t, slot);
         if (share < this.p.minBuyShare) continue;
+        if (up > this.p.maxRunup) continue;
+        if (t.peakPrice > 0) {
+          const dip = 1 - price / t.peakPrice;
+          if (dip < this.p.minDipFromPeak || dip > this.p.maxDipFromPeak) continue;
+        }
+        if (this.p.minRecentBuySol > 0) {
+          let rb = 0;
+          for (const r of t.recent) if (r.buy && slot - r.slot <= 400) rb += r.sol;
+          if (rb < this.p.minRecentBuySol) continue;
+        }
+        if (this.p.maxAgeSlots > 0 && t.createdSlot !== null && slot - t.createdSlot > this.p.maxAgeSlots) continue;
         const buyers = t.buyers.size;
         if (
           realSol >= this.p.deepMinRealSol &&
@@ -323,6 +354,46 @@ export class Climber {
         exposure += size;
         slotsFree -= 1;
         pendingMints.add(c.mint);
+      }
+    }
+
+
+    // --- guardrail sleeve: cheap distinct-mint round trips on schedule
+    {
+      const want = Math.min(24, 6 + Math.floor(elapsed / 2200));
+      const guardOpen = [...this.meta.values()].filter((m) => m.tier === 'guard').length;
+      if (
+        elapsed > 4000 &&
+        this.traded.size < want &&
+        guardOpen < 2 &&
+        state.committedPositionCount() + orders.filter((o) => o.side === 'buy').length < 5 &&
+        orders.length < 14 &&
+        cashSol > 0.3
+      ) {
+        const tradedNow = new Set<string>();
+        for (const e of batch.events) if (e.event === 'TradeEvent') tradedNow.add(e.mint);
+        for (const mint of tradedNow) {
+          if (this.traded.has(mint) || state.positions.has(mint) || pendingMints.has(mint)) continue;
+          const curve = state.curves.get(mint);
+          const t = this.tracks.get(mint);
+          if (!curve || curve.complete || !t) continue;
+          const realSol = Number(curve.real_quote_reserves) / SOL;
+          if (realSol < 1.5 || realSol > 45) continue;
+          if (t.buyers.size < 6) continue;
+          if (this.buyShare(t, slot) < 0.5) continue;
+          const price = this.priceOf(curve);
+          if (price <= 0) continue;
+          const up = this.runup(t, slot, price);
+          if (up !== null && up < -0.08) continue;
+          const maxBuy = Number(state.maxBuyLamports(mint)) / SOL;
+          const size = Math.min(0.012, maxBuy * 0.98);
+          if (size < 0.0105) continue;
+          orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(size * SOL)), max_slippage_bps: 2000 });
+          this.meta.set(mint, { entryPrice: price, peakPrice: price, lastAddPrice: price, firstSlot: slot, tier: 'guard', spentSol: size, adds: 0 });
+          this.traded.add(mint); // count on attempt; a failed fill retries via want gap later only if removed below
+          pendingMints.add(mint);
+          break;
+        }
       }
     }
 
